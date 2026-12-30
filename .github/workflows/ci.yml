@@ -1,0 +1,49 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.9', '3.14']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -B -m unittest -v
+      - run: bash -n wtdeck.bash
+      - if: runner.os == 'macOS'
+        run: |
+          zsh -n wtdeck.zsh
+          ruby -c Formula/wtdeck.rb
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fish
+          fish -n wtdeck.fish
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package and publish the tested tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git archive --format=tar.gz --prefix=wtdeck/ -o wtdeck.tar.gz HEAD -- 'wtdeck*.py' wtdeck.zsh wtdeck.bash wtdeck.fish README.md LICENSE docs
+          sha256sum wtdeck.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes wtdeck.tar.gz SHA256SUMS

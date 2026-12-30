@@ -7,7 +7,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+from contextlib import nullcontext
+import wtdeck_state as storage
+from wtdeck_config import settings
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,6 +77,8 @@ def inspect_tree(path: Path, now: datetime, *, audit=None, prs=None, manual=Fals
     if admin == common or not (ref.startswith("refs/heads/") or (manual and detached)):
         return "keep", "primary or detached", head
     branch = ref.removeprefix("refs/heads/")
+    if branch in settings.protected_branches:
+        return "keep", "protected branch", head
     if branch in ("main", "master"):
         return "keep", "main branch", head
 
@@ -82,6 +88,8 @@ def inspect_tree(path: Path, now: datetime, *, audit=None, prs=None, manual=Fals
         audit.basis = "FORCE · skips PR, merge age and upstream checks"
         return local_status(path, Path(admin), ref, head, audit)
 
+    if settings.github == "off":
+        return "keep", "GitHub disabled", head
     url = git(path, "remote", "get-url", "origin").decode().rstrip("\n")
     origin = re.fullmatch(
         r"(?:git@github\.com:|(?:https://|ssh://git@)github\.com/)"
@@ -109,8 +117,7 @@ def inspect_tree(path: Path, now: datetime, *, audit=None, prs=None, manual=Fals
                 audit.primary_refs = tuple(refs)
                 audit.basis = "Scratch HEAD in " + ", ".join(refs)
             return local_status(path, Path(admin), ref, head, audit)
-        if (path.name.startswith("scratch-") and hasattr(path.stat(), "st_birthtime")
-                and now.timestamp() - path.stat().st_birthtime >= 7 * 86400):
+        if (path.name.startswith("scratch-") and now.timestamp() - getattr(path.stat(), "st_birthtime", path.stat().st_mtime) >= 7 * 86400):
             return "remind", "scratch 7d+ without PR", head
         return "keep", "no PR", head
     if len(prs) != 1:
@@ -125,12 +132,12 @@ def inspect_tree(path: Path, now: datetime, *, audit=None, prs=None, manual=Fals
     if not detached and pr["headRefOid"] != head:
         return "keep", "different PR tip", head
     merged = datetime.strptime(pr["mergedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    if now - merged < timedelta(hours=72):
-        return "keep", "merged under 72h ago", head
+    if now - merged < timedelta(hours=settings.merged_after_hours):
+        return "keep", f"merged under {settings.merged_after_hours}h ago", head
 
     if audit is not None:
         match = "contains detached commit" if detached else "HEAD matches"
-        audit.basis = f"PR #{pr.get('number', '?')} merged 72h+ · {match}"
+        audit.basis = f"PR #{pr.get('number', '?')} merged {settings.merged_after_hours}h+ · {match}"
     return local_status(path, Path(admin), ref, head, audit)
 
 
@@ -252,7 +259,13 @@ def backup_changes(path, head, ref, audit):
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=BACKUPS))
     # Store both index and working tree versions. Do not mutate the checkout or stash.
-    (folder / "checkout.json").write_text(json.dumps(dict(path=str(path), ref=ref, head=head)))
+    common = os.fsdecode(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\n"))
+    # Git patches already reconstruct tracked files, including staged additions.
+    extras = [name for name in audit.review if audit.changes.get(name) in (None, "??", "!!")]
+    (folder / "checkout.json").write_text(json.dumps(dict(
+        path=str(path), ref=ref, head=head, common=common, extras=extras,
+        patches=[name for name, patch in (("staged.patch", audit.staged), ("unstaged.patch", audit.unstaged))
+                 if patch])))
     for name, content in (("staged.patch", audit.staged), ("unstaged.patch", audit.unstaged)):
         if content:
             (folder / name).write_bytes(content)
@@ -310,7 +323,7 @@ def local_status(path, admin, ref, head, audit=None):
         return "keep", "protected files: " + ", ".join(sorted(protected)), head
     if set(audit.counts) - REBUILDABLE:
         return "keep", "ignored files need review", head
-    return "eligible", "merged 72h+ and clean", head
+    return "eligible", f"merged {settings.merged_after_hours}h+ and clean", head
 
 
 ROOT = Path.home() / ".worktrees"
@@ -358,6 +371,8 @@ def rex_activity():
         return json.loads(subprocess.check_output(
             ["rex", "--autostart=false", *args], timeout=25, stderr=subprocess.PIPE))
 
+    if settings.rex == "off":
+        return []
     sessions = rex("ls", "--json")["sessions"] if shutil.which("rex") else []
     if not sessions:
         return []
@@ -514,16 +529,29 @@ def close_panes(path, panes, **activity_options):
             return "Rex close failed"
 
 
-DOCKER_SOCKET = "unix://" + str(Path.home() / ".docker/run/docker.sock")
-VOLUME_LOG = Path.home() / "Library/Logs/wtdeck-volumes.jsonl"
+LINUX = sys.platform.startswith("linux")
+DOCKER_SOCKET = "unix:///var/run/docker.sock" if LINUX else "unix://" + str(Path.home() / ".docker/run/docker.sock")
+DOCKER_CONTEXT = "default" if LINUX else "desktop-linux"
+DOCKER_BIN = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
+VOLUME_LOG = (storage.DATA if LINUX else Path.home() / "Library/Logs") / "wtdeck-volumes.jsonl"
+
+
+def host_path(source):
+    if LINUX:
+        return Path(source).resolve()
+    return Path(str(Path(source.removeprefix("/host_mnt")).resolve()).casefold())
 
 
 def docker(*args):
     # Pin operations to the local socket even if the selected context changes mid-run.
-    target = ("--context", "desktop-linux") if args[0] == "context" else ("--host", DOCKER_SOCKET)
+    if settings.docker == "off" or not DOCKER_BIN:
+        raise RuntimeError("Docker checks disabled or unavailable")
+    target = ("--context", DOCKER_CONTEXT) if args[0] == "context" else ("--host", DOCKER_SOCKET)
+    logs = args[:2] == ("container", "logs")
     return subprocess.run(
-        ["/usr/local/bin/docker", *target, *args], env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
-        check=True, capture_output=True, text=True, timeout=60,
+        [DOCKER_BIN, *target, *args], env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if logs else subprocess.PIPE,
+        text=True, errors="replace" if logs else "strict", timeout=60,
     ).stdout.splitlines()
 
 
@@ -559,16 +587,13 @@ class DockerPlan:
 
 
 def docker_plan(path, *, force=False):
-    endpoint = docker("context", "inspect", "desktop-linux", "--format", "{{.Endpoints.docker.Host}}")
+    endpoint = docker("context", "inspect", DOCKER_CONTEXT, "--format", "{{.Endpoints.docker.Host}}")
     if endpoint != [DOCKER_SOCKET]:
         raise RuntimeError("unexpected Docker endpoint")
     prefix = "com.docker.compose."
     projects, foreign, shared = set(), set(), set()
     plan = DockerPlan()
-    tree = Path(str(path).casefold())
-
-    def host_path(source):
-        return Path(str(Path(source.removeprefix("/host_mnt")).resolve()).casefold())
+    tree = host_path(str(path))
 
     fields = ("Name State.Status Config.Labels Mounts NetworkSettings.Networks HostConfig.NetworkMode "
               "HostConfig.AutoRemove State.StartedAt")
@@ -611,7 +636,7 @@ def docker_plan(path, *, force=False):
         plan.containers[cid] = (name.lstrip("/"), state, started)
         for mount in mounts:
             if mount["Type"] == "bind":
-                source = Path(mount["Source"].removeprefix("/host_mnt")).resolve()
+                source = Path(mount["Source"] if LINUX else mount["Source"].removeprefix("/host_mnt")).resolve()
                 if source.is_relative_to(path):
                     plan.binds.add(str(source))
             if mount["Type"] == "volume":
@@ -635,6 +660,7 @@ def remove_docker(path, plan):
     containers, networks, volumes = plan.containers, plan.networks, plan.volumes
     if volumes:
         # Preserve the association with anonymous database volumes after their containers disappear.
+        VOLUME_LOG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(VOLUME_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a") as log:
             print(json.dumps(dict(time=datetime.now().isoformat(), tree=str(path), mounts=volumes)), file=log)
@@ -665,12 +691,14 @@ def check(path, apply, *, selection=None, confirm=None, prs=None, report=None, f
     if force and (not apply or selection is None or confirm is None):
         raise ValueError("force requires an interactive selection and confirmation")
     # Only the single-row confirmation flow may apply outside the scheduled root.
-    if path.parent.parent != ROOT and (selection is None or (apply and confirm is None)):
+    if path.parent.parent not in settings.automatic(ROOT) and (selection is None or (apply and confirm is None)):
         raise ValueError("outside automatic cleanup scope")
     if confirm is not None and (not apply or selection is None):
         raise ValueError("confirmation requires one selected worktree")
     if apply and prs is not None:
         raise ValueError("apply requires a fresh PR lookup")
+    if storage.pinned(path):
+        return "keep", "pinned worktree"
     original = registered(path)
     common, admin, _, ref = original
     audit = FileAudit(detailed=confirm is not None, force=force)
@@ -708,6 +736,8 @@ def check(path, apply, *, selection=None, confirm=None, prs=None, report=None, f
             return "keep", "PR or files changed after preview"
 
     def recheck(expected):
+        if storage.pinned(path):
+            return "keep", "pinned worktree"
         current_panes = []
         if busy := in_use(path, panes=current_panes if force else None, **activity_options):
             return "keep", busy
@@ -725,73 +755,83 @@ def check(path, apply, *, selection=None, confirm=None, prs=None, report=None, f
         if registered(path) != original or git(path, "rev-parse", "HEAD").strip() != head.encode():
             return "keep", "checkout changed during scan"
 
-    if blocked := recheck(plan):
-        return blocked
-    if not apply and (not branch or audit.primary_refs):
-        return "keep", "manual confirmation required"
-    description = f"merged 72h+ and clean, containers={len(containers)}, networks={len(networks)}"
-    if audit.counts:
-        description += ", ignored=" + str(sum(audit.counts.values()))
-    if not apply:
-        return "would-remove", description
-    backup = None
-    if force and (audit.changes or audit.review):
-        try:
-            backup = backup_changes(path, head, ref, audit)
-        except (OSError, ValueError) as exc:
-            return "keep", f"backup failed ({type(exc).__name__})"
+    # Hold the pin/restore lock only after the interactive confirmation.
+    with storage.exclusive(path) if apply else nullcontext():
         if blocked := recheck(plan):
             return blocked
-    if plan.running:
-        with _docker_lock:
-            if docker_plan(path, force=True) != plan:
-                return "remind", "activity changed during Docker scan"
+        if not apply and (not branch or audit.primary_refs):
+            return "keep", "manual confirmation required"
+        description = f"merged {settings.merged_after_hours}h+ and clean, containers={len(containers)}, networks={len(networks)}"
+        if audit.counts:
+            description += ", ignored=" + str(sum(audit.counts.values()))
+        if not apply:
+            return "would-remove", description
+        backup = None
+        if force and (audit.changes or audit.review):
             try:
-                docker("container", "stop", *sorted(plan.running))
-            except (OSError, subprocess.SubprocessError):
-                return "keep", "Docker stop failed"
-        plan = plan.stopped()
-        # Shutdown can flush new files into a bind mount or release Desktop handles.
-        if blocked := recheck(plan):
-            return blocked
-    if panes:
-        if failure := close_panes(path, panes, **activity_options):
-            return "keep", failure
-        panes.clear()
-        if blocked := recheck(plan):
-            return blocked
-    if containers:
-        with _docker_lock:
-            if docker_plan(path, force=force) != plan:
-                return "remind", "activity changed during Docker scan"
-            remove_docker(path, plan)
-        plan = DockerPlan()
-        if blocked := recheck(plan):
-            return blocked
-    args = ["worktree", "remove"]
-    if force and backup and ("Tracked changes" in audit.counts or "Untracked" in audit.counts):
-        args.append("--force")
-    # Two worktrees of one clone share Git administration, even with different
-    # remotes or branch names. Revalidate after waiting behind a sibling.
-    lock = _git_locks.setdefault(common.resolve(), threading.Lock())
-    waited = not lock.acquire(blocking=False)
-    if waited:
-        lock.acquire()
-    try:
-        if waited and (blocked := recheck(plan)):
-            return blocked
-        git(common, *args, "--", str(path))
-        if path.exists() or admin.exists():
-            raise RuntimeError("incomplete removal")
-    finally:
-        lock.release()
-    if force:
-        description = f"Backup: {backup}" if backup else "branch retained"
-    return "removed", description
+                backup = backup_changes(path, head, ref, audit)
+            except (OSError, ValueError) as exc:
+                return "keep", f"backup failed ({type(exc).__name__})"
+            if blocked := recheck(plan):
+                return blocked
+        receipt = storage.receipt(path, common, ref, head, backup,
+                                  "force" if force else "manual" if manual else "auto")
+        storage.record("started", **receipt)
+        if plan.running:
+            with _docker_lock:
+                if docker_plan(path, force=True) != plan:
+                    return "remind", "activity changed during Docker scan"
+                try:
+                    docker("container", "stop", *sorted(plan.running))
+                except (OSError, subprocess.SubprocessError):
+                    return "keep", "Docker stop failed"
+            plan = plan.stopped()
+            # Shutdown can flush new files into a bind mount or release Desktop handles.
+            if blocked := recheck(plan):
+                return blocked
+        if panes:
+            if failure := close_panes(path, panes, **activity_options):
+                return "keep", failure
+            panes.clear()
+            if blocked := recheck(plan):
+                return blocked
+        if containers:
+            with _docker_lock:
+                if docker_plan(path, force=force) != plan:
+                    return "remind", "activity changed during Docker scan"
+                remove_docker(path, plan)
+            plan = DockerPlan()
+            if blocked := recheck(plan):
+                return blocked
+        args = ["worktree", "remove"]
+        if force and backup and ("Tracked changes" in audit.counts or "Untracked" in audit.counts):
+            args.append("--force")
+        # Two worktrees of one clone share Git administration, even with different
+        # remotes or branch names. Revalidate after waiting behind a sibling.
+        lock = _git_locks.setdefault(common.resolve(), threading.Lock())
+        waited = not lock.acquire(blocking=False)
+        if waited:
+            lock.acquire()
+        try:
+            if waited and (blocked := recheck(plan)):
+                return blocked
+            with storage.exclusive(common):
+                git(common, *args, "--", str(path))
+            if path.exists() or admin.exists():
+                raise RuntimeError("incomplete removal")
+        finally:
+            lock.release()
+        if force:
+            description = f"Backup: {backup}" if backup else "branch retained"
+        try:
+            storage.record("removed", **receipt)
+        except OSError:
+            description += " · history update failed"
+        return "removed", description
 
 
 def decisions(*, apply=False):
-    for path in sorted(ROOT.glob("*/*")):
+    for path in sorted({p for root in settings.automatic(ROOT) for p in root.glob("*/*")}):
         if not (path / ".git").is_file():
             continue
         try:
@@ -811,13 +851,13 @@ def run(*, apply=False):
     reminders = []
     failed = False
     for path, state, reason in decisions(apply=apply):
-        name = str(path.relative_to(ROOT))
+        name = str(path.relative_to(ROOT)) if settings.auto_roots is None else str(path)
         print(state, repr(name), "-", reason, flush=True)
         if state == "skipped":
             failed = True
         if state == "remind":
             reminders.append(f"{name} ({reason})")
     if apply and reminders and Path("/usr/bin/osascript").is_file():
-        subprocess.run(["/usr/bin/osascript", "-e", 'on run argv\n display notification (item 1 of argv) with title "WTDeck · Worktree 已保留"\nend run',
+        subprocess.run(["/usr/bin/osascript", "-e", 'on run argv\n display notification (item 1 of argv) with title "WTDeck · Worktree retained"\nend run',
                         "--", ", ".join(reminders)], timeout=15, check=True)
     return int(failed)

@@ -20,6 +20,9 @@ class CleanupIntegration(unittest.TestCase):
     def test_disposable_worktree(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ), patch.multiple(
                 cleanup, ROOT=None, VOLUME_LOG=None, docker=None, in_use=None):
+            isolate = patch.object(cleanup.storage, "DATA", Path(tmp) / "state")
+            isolate.start()
+            self.addCleanup(isolate.stop)
             inspect_tree = cleanup.inspect_tree
             base = Path(tmp).resolve()
             os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
@@ -160,7 +163,7 @@ class CleanupIntegration(unittest.TestCase):
                 assert check_tree(destination, True)[0] == "remind"
                 assert destination.exists() and not removals
             other[3] = {}
-            other[4] = [{"Type": "bind", "Source": "/host_mnt" + str(destination / "db")}]
+            other[4] = [{"Type": "bind", "Source": ("" if cleanup.LINUX else "/host_mnt") + str(destination / "db")}]
             assert check_tree(destination, True)[0] == "remind"
             rows["container"].pop()
             network[3] = {"another": {}}
@@ -280,6 +283,7 @@ class ManualCandidates(unittest.TestCase):
         self.tree.parent.mkdir(parents=True)
         for mocked in (patch.dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"),
                        patch.object(cleanup, "ROOT", root / "auto"),
+                       patch.object(cleanup.storage, "DATA", root / "state"),
                        patch.object(cleanup, "BACKUPS", root / "backups"),
                        patch.object(cleanup, "in_use", return_value=False),
                        patch.object(cleanup, "docker_plan", return_value=cleanup.DockerPlan())):

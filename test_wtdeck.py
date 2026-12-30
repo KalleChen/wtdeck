@@ -63,7 +63,7 @@ class Inventory(unittest.TestCase):
         labels = {"com.docker.compose.project": "demo",
                   "com.docker.compose.project.working_dir": t.path}
         ports = {"8000/tcp": [{"HostPort": "8010"}, {"HostPort": "8010"}]}
-        bind = {"Type": "bind", "Source": "/host_mnt" + other.path + "/src"}
+        bind = {"Type": "bind", "Source": ("" if w.cleanup.LINUX else "/host_mnt") + other.path + "/src"}
         items = [
             ("a", "/web", "running", labels, [{"Type": "volume", "Name": "pg"}], ports),
             ("b", "/pg", "exited", {"com.docker.compose.project": "demo2",

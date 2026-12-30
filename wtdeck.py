@@ -21,6 +21,9 @@ import threading
 from queue import Queue, Empty
 
 import wtdeck_cleanup as cleanup
+import wtdeck_state as storage
+from wtdeck_config import settings
+from wtdeck_inventory import age, git_activity, git_label, gitlab_requests, port_conflicts
 
 HOME = Path.home()
 ROOT = cleanup.ROOT
@@ -56,6 +59,12 @@ class Tree:
     reason: str = "Checking cleanup preview"
     size_bytes: int = None
     primary_refs: list = None
+    activity: dict = None
+    pinned: bool = False
+
+    @property
+    def gitlab(self):
+        return self.repo.startswith("gitlab.com/")
 
     @property
     def mode(self):
@@ -63,7 +72,7 @@ class Tree:
 
     @property
     def managed(self):
-        return self.kind == "linked" and Path(self.path).parent.parent == ROOT
+        return self.kind == "linked" and Path(self.path).parent.parent in settings.automatic(ROOT)
 
     @property
     def running(self):
@@ -106,8 +115,10 @@ def seeds(root, depth):
 def discover(warnings):
     repos = set()
     trees = []
-    roots = [(HOME / "Develop", 5), (HOME / ".codex/worktrees", 2), (ROOT, 2)]
-    origin = Path(os.environ.get("WTDECK_ORIGIN", os.getcwd())).resolve()
+    roots = ([(HOME / "Develop", settings.max_depth), (HOME / ".codex/worktrees", 2)]
+             if settings.roots is None else [(p, settings.max_depth) for p in settings.roots])
+    roots.extend((p, 2) for p in settings.automatic(ROOT) if (p, 2) not in roots)
+    origin = Path(os.environ.get("WTDECK_ORIGIN", os.environ.get("WTDECK_CWD", os.getcwd()))).resolve()
     for parent in (origin, *origin.parents):
         if (parent / ".git").exists():
             roots.insert(0, (parent, 0))
@@ -133,7 +144,15 @@ def discover(warnings):
                                              r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", origin, re.I)
                         if match:
                             repo = match[1].lower()
+                        else:
+                            lab = re.fullmatch(r"(?:git@gitlab\.com:|(?:https://|ssh://git@)gitlab\.com/)"
+                                               r"([\w.-]+(?:/[\w.-]+)+?)(?:\.git)?/?", origin, re.I)
+                            if lab:
+                                repo = "gitlab.com/" + lab[1].removesuffix(".git")
                     rows = list(registrations(data, repo))
+                    for tree in rows:
+                        if tree.kind == "linked":
+                            tree.pinned = storage.pinned(tree.path)
                     trees.extend(rows)
                     repos.add(common)
                 except ERRORS as exc:
@@ -146,7 +165,7 @@ def discover(warnings):
 def pull_requests(trees):
     groups = defaultdict(set)
     for t in trees:
-        if t.kind == "linked" and t.branch and "/" in t.repo:
+        if t.kind == "linked" and t.branch and "/" in t.repo and not t.gitlab:
             groups[t.repo].add(t.branch)
     result = {}
     warnings = []
@@ -169,7 +188,7 @@ def pull_requests(trees):
             except ERRORS as exc:
                 warnings.append(f"GitHub {repo}: {type(exc).__name__}")
     for t in trees:
-        if t.kind == "linked" and not t.branch and "/" in t.repo:
+        if t.kind == "linked" and not t.branch and "/" in t.repo and not t.gitlab:
             try:
                 result[t.repo, None, t.head] = cleanup.commit_prs(t.repo, t.head)
             except ERRORS as exc:
@@ -183,38 +202,31 @@ def files(path, head="HEAD"):
     return dict(audit.counts)
 
 
-def host_path(value):
-    return Path(str(Path(value.removeprefix("/host_mnt")).resolve()).casefold())
-
-
 def docker(trees):
-    cmd = ["docker", "--host", "unix://" + str(HOME / ".docker/run/docker.sock"), "container"]
-    ids = run(*cmd, "ls", "-aq", "--no-trunc").splitlines()
-    template = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .Config.Labels}},'
-                '{{json .Mounts}},{{json .NetworkSettings.Ports}}]')
-    info = []
-    for pos in range(0, len(ids), 64):
-        raw = run(*cmd, "inspect", "--format", template, *ids[pos:pos+64])
-        info.extend(json.loads(line) for line in raw.splitlines())
-    if sorted(row[0] for row in info) != sorted(ids):
-        raise ValueError("incomplete Docker inventory")
+    info = cleanup.inventory("container", "Name State.Status Config.Labels Mounts NetworkSettings.Ports "
+                             "HostConfig.PortBindings", "-a")
     return match_containers(trees, info)
 
 
 def match_containers(trees, info):
-    paths = {host_path(t.path): t.path for t in trees if t.kind != "stale"}
+    paths = {cleanup.host_path(t.path): t.path for t in trees if t.kind != "stale"}
     mapped, other = defaultdict(list), []
-    for _, name, state, labels, mounts, ports in info:
+    for cid, name, state, labels, mounts, ports, *configured in info:
         meta = {key.removeprefix("com.docker.compose."): value
                 for key, value in (labels or {}).items() if key.startswith("com.docker.compose.")}
         cwd = meta.get("project.working_dir", "")
         sources = [cwd, *meta.get("project.config_files", "").split(",")]
         sources.extend(m["Source"] for m in mounts if m["Type"] == "bind")
-        locations = {host_path(p) for p in sources if p.startswith("/")}
+        locations = {cleanup.host_path(p) for p in sources if p.startswith("/")}
         matches = {path for root, path in paths.items() if any(p.is_relative_to(root) for p in locations)}
         published = {f"{b['HostPort']}→{port}" for port, bindings in (ports or {}).items()
                      for b in bindings or [] if state == "running"}
-        container = dict(project=meta.get("project"), service=meta.get("service") or name.lstrip("/"),
+        bindings = ports if state == "running" else (configured[0] if configured else {})
+        endpoints = [(b.get("HostIp", ""), b["HostPort"], target.split("/")[-1])
+                     for target, addresses in (bindings or {}).items() for b in addresses or []
+                     if b.get("HostPort") not in (None, "", "0")]
+        container = dict(id=cid, name=name.lstrip("/"), bindings=endpoints,
+                         project=meta.get("project"), service=meta.get("service") or name.lstrip("/"),
                          state=state, ports=sorted(published), directory=cwd,
                          volumes=sorted(m["Name"] for m in mounts if m["Type"] == "volume"))
         if len(matches) == 1:
@@ -222,6 +234,7 @@ def match_containers(trees, info):
         else:
             container["reason"] = "ambiguous" if matches else "unmatched"
             other.append(container)
+    port_conflicts([c for group in mapped.values() for c in group] + other)
     return mapped, other
 
 
@@ -250,6 +263,12 @@ def match_prs(t, prs):
 
 
 def preview(t):
+    if t.pinned:
+        return "keep", "pinned worktree"
+    if t.branch in settings.protected_branches or t.branch in ("main", "master"):
+        return "keep", "protected branch"
+    if t.gitlab:
+        return "keep", "GitLab MR status is informational · Shift+D for manual cleanup"
     if t.managed and not t.merged:
         t.files = files(t.path, t.head)
     if "/" not in t.repo:
@@ -275,7 +294,11 @@ def preview(t):
 def classify(t, decision):
     state, reason = decision or ("skipped", "No preview result")
     t.reason = reason
-    if state == "skipped":
+    if reason in ("pinned worktree", "protected branch"):
+        t.cleanup = "BLOCKED"
+    elif t.gitlab:
+        t.cleanup = "REVIEW" if t.prs is not None else "UNKNOWN"
+    elif state == "skipped":
         t.cleanup = "UNKNOWN"
     elif reason in {"unsupported origin", "primary or detached"}:
         t.cleanup = "REVIEW"
@@ -288,7 +311,7 @@ def classify(t, decision):
         t.cleanup = "REVIEW"
         if t.branch and len(t.prs) == 1 and not t.prs[0]["matches"]:
             t.reason = "HEAD or PR source differs · " + reason
-    elif reason == "merged under 72h ago":
+    elif reason == f"merged under {settings.merged_after_hours}h ago":
         t.cleanup = "WAIT"
     elif reason == "PR not merged" and t.prs[0]["state"] == "OPEN":
         t.cleanup = "OPEN"
@@ -304,7 +327,7 @@ def classify(t, decision):
         stamp = t.prs[0]["mergedAt"] if t.branch and t.prs else None
         merged_at = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if stamp else None
         if (not t.merged or set(t.files) - cleanup.REBUILDABLE or t.locked or not merged_at
-                or datetime.now(merged_at.tzinfo) - merged_at < timedelta(hours=72)):
+                or datetime.now(merged_at.tzinfo) - merged_at < timedelta(hours=settings.merged_after_hours)):
             t.cleanup, t.reason = "REVIEW", "Preview differs from current inventory"
         else:
             t.cleanup = "READY"
@@ -409,6 +432,7 @@ def size_label(value):
 
 def scan(show_local=None, *, sizes=True, refresh=False):
     warnings = []
+    sizes = sizes and settings.show_disk_usage
     health = {}
     def collect(name, job):
         try:
@@ -443,9 +467,16 @@ def scan(show_local=None, *, sizes=True, refresh=False):
                     usage[disk.submit(disk_bytes, t.path)] = t
                 else:
                     entries[t.path] = cached[t.path]
-        pr_job = pool.submit(pull_requests, linked) if shutil.which("gh") else None
-        docker_job = pool.submit(docker, trees) if shutil.which("docker") else None
-        rex_job = pool.submit(rex, trees) if shutil.which("rex") else None
+        lab = {}
+        health["GitLab"] = "OFF"
+        if settings.gitlab != "off" and shutil.which("glab"):
+            lab = {pool.submit(gitlab_requests, t.repo.removeprefix("gitlab.com/"), t.branch, run): t
+                   for t in linked if t.gitlab and t.branch}
+        pr_job = pool.submit(pull_requests, linked) if settings.github != "off" and shutil.which("gh") else None
+        docker_job = pool.submit(docker, trees) if settings.docker != "off" and shutil.which("docker") else None
+        rex_job = pool.submit(rex, trees) if settings.rex != "off" and shutil.which("rex") else None
+        activity = {pool.submit(git_activity, t.path, git): t for t in linked
+                    if (Path(t.path) / ".git").is_file()}
         result = dict(schedule=schedule.result(), health=health, warnings=warnings,
                       unmatched_containers=None, loading=True)
         if sizes:
@@ -471,6 +502,14 @@ def scan(show_local=None, *, sizes=True, refresh=False):
         warnings.extend(errors)
         if errors:
             health["GitHub"] = "PARTIAL"
+        for job, tree in lab.items():
+            try:
+                prs[tree.repo, tree.branch] = job.result()
+            except ERRORS as exc:
+                health["GitLab"] = "PARTIAL"
+                warnings.append(f"GitLab {tree.repo}: {type(exc).__name__}")
+        if lab and health["GitLab"] == "OFF":
+            health["GitLab"] = "OK"
         health["Cleanup"] = "OK"
 
         # Render only completed results. Preview mutates its copy while doing I/O.
@@ -480,10 +519,16 @@ def scan(show_local=None, *, sizes=True, refresh=False):
             row = replace(t)
             checks[pool.submit(preview, row)] = (t, row)
 
-        measuring = {t.path for t in usage.values()}
+        measuring = Counter(t.path for t in (*usage.values(), *activity.values()))
+
+        def measured(t):
+            measuring[t.path] -= 1
+            if measuring[t.path] == 0:
+                submit(t)
+
         for t in linked:
             match_prs(t, prs)
-            # Wait for this row's du to exit so lsof cannot mistake it for activity.
+            # Wait for local Git and du probes so lsof cannot mistake them for user activity.
             if t.path not in measuring:
                 submit(t)
 
@@ -495,9 +540,17 @@ def scan(show_local=None, *, sizes=True, refresh=False):
         progress()
         last = time.monotonic()
         changed = False
-        while usage or checks:
-            done, _ = wait([*usage, *checks], return_when=FIRST_COMPLETED)
+        while usage or checks or activity:
+            done, _ = wait([*usage, *activity, *checks], return_when=FIRST_COMPLETED)
             for job in done:
+                if job in activity:
+                    tree = activity.pop(job)
+                    try:
+                        tree.activity = job.result()
+                    except ERRORS as exc:
+                        warnings.append(f"Git status {Path(tree.path).name}: {type(exc).__name__}")
+                    measured(tree)
+                    continue
                 if job in usage:
                     t = usage.pop(job)
                     try:
@@ -508,7 +561,7 @@ def scan(show_local=None, *, sizes=True, refresh=False):
                     except ERRORS as exc:
                         health["Disk"] = "PARTIAL"
                         warnings.append(f"Disk {Path(t.path).name}: {type(exc).__name__}")
-                    submit(t)
+                    measured(t)
                     continue
                 t, row = checks.pop(job)
                 try:
@@ -522,11 +575,11 @@ def scan(show_local=None, *, sizes=True, refresh=False):
                 classify(t, decision)
                 if health["Git"] != "OK" and t.cleanup == "READY":
                     t.cleanup, t.reason = "UNKNOWN", "Incomplete Git inventory"
-            if time.monotonic() - last >= 1 or not (usage or checks):
+            if time.monotonic() - last >= 1 or not (usage or activity or checks):
                 if changed:
                     save_cache("sizes-v1.json", entries, warnings)
                     changed = False
-                if usage or checks:
+                if usage or activity or checks:
                     progress()
                 last = time.monotonic()
         result.pop("note", None)
@@ -537,7 +590,7 @@ def scan(show_local=None, *, sizes=True, refresh=False):
 def summary(trees, report):
     linked = [t for t in trees if t.kind == "linked"]
     health = report["health"]
-    known = health.get("GitHub") in ("OK", "PARTIAL")
+    known = any(health.get(k) in ("OK", "PARTIAL") for k in ("GitHub", "GitLab"))
     return dict(
         linked=len(linked), primary=sum(t.kind == "primary" for t in trees),
         stale=sum(t.kind == "stale" for t in trees), managed=sum(t.managed for t in linked),
@@ -577,7 +630,7 @@ def pr_label(t):
     p = t.prs[0]
     if not t.branch and p.get("containsCommit") and p["isCrossRepository"] is False:
         return f"#{p['number']} {p['state']}"
-    return f"#{p['number']} {p['state']}" + ("" if p["matches"] else " ≠")
+    return ("!" if t.gitlab else "#") + f"{p['number']} {p['state']}" + ("" if p["matches"] else " ≠")
 
 
 def blocked_hint(reason):
@@ -588,7 +641,7 @@ def blocked_hint(reason):
     if reason.startswith("backup failed"):
         return "Backup failed. Check disk space and permissions. Checkout and Docker resources were kept."
     if reason.startswith("no PR"):
-        return "No matching PR. Normal cleanup requires a PR merged for 72h. Shift+D for manual removal."
+        return f"No matching PR. Normal cleanup requires a PR merged for {settings.merged_after_hours}h. Shift+D for manual removal."
     if reason.startswith("protected files:"):
         if "Nested repository" in reason:
             return "Move the nested repository out of this checkout first."
@@ -597,7 +650,7 @@ def blocked_hint(reason):
         "PR not merged": "The PR is open or closed without merging. Wait for a merge or use Shift+D.",
         "different upstream": "The upstream points to a different remote or branch. Check git branch -vv.",
         "different tracking tip": "Local HEAD differs from the remote-tracking branch. Check git branch -vv.",
-        "merged under 72h ago": "Wait until 72h after the merge or use Shift+D.",
+        f"merged under {settings.merged_after_hours}h ago": f"Wait until {settings.merged_after_hours}h after the merge or use Shift+D.",
         "ambiguous PRs": "Multiple PRs matched. Review them before using Shift+D.",
         "different PR tip": "Local HEAD differs from the PR head. Shift+D removes the checkout and keeps the local branch.",
         "different PR source": "The PR is from another repository or branch. Check its source before using Shift+D.",
@@ -615,6 +668,8 @@ def blocked_hint(reason):
         "activity changed during Docker scan": "Docker resources changed. Refresh and preview again.",
         "locked or operation in progress": "Finish the Git operation or unlock the worktree before retrying.",
         "nested repository": "Move the nested repository out of the checkout first.",
+        "pinned worktree": "Use P to unpin this worktree before cleanup.",
+        "protected branch": "This branch is protected. Check cleanup.protected_branches.",
         "main branch": "main and master are protected even in force mode.",
         "detached HEAD needs a branch": "Create a branch to preserve this commit before force removal.",
         "selected checkout changed": "The branch, directory or HEAD changed. Refresh and select it again.",
@@ -626,7 +681,13 @@ def blocked_hint(reason):
 def detail(t, *, explain=True):
     yield f"{t.repo}  /  {t.branch or 'detached'}     {t.head[:10]}"
     yield short(t.path)
-    yield f"Disk       {size_label(t.size_bytes)}"
+    if t.activity:
+        stamp = datetime.fromtimestamp(t.activity["timestamp"]).strftime("%Y-%m-%d %H:%M")
+        yield f"Git        {git_label(t.activity)} · {stamp} ({t.activity['source']})"
+    if settings.show_disk_usage:
+        yield f"Disk       {size_label(t.size_bytes)}"
+    if t.pinned:
+        yield "Pinned     Protected from cleanup"
     if t.primary_refs:
         yield "Scratch    HEAD in " + ", ".join(t.primary_refs)
     yield f"Cleanup    {t.mode} · {t.cleanup} · {t.reason}"
@@ -641,7 +702,8 @@ def detail(t, *, explain=True):
         if not t.branch:
             match = ("contains detached commit" if pr.get("containsCommit") and not pr["isCrossRepository"]
                      else "commit or source not verified")
-        yield f"PR         {pr['url']} · {pr['state']}{when} · {match}"
+        label = "MR" if t.gitlab else "PR"
+        yield f"{label}         {pr['url']} · {pr['state']}{when} · {match}"
     if t.files:
         yield "Files      " + " · ".join(f"{n} {k}" for k, n in t.files.items())
     if t.panes is None or t.panes:
@@ -656,6 +718,8 @@ def detail(t, *, explain=True):
             yield f"Docker     {project} · {sum(c['state']=='running' for c in group)}/{len(group)} running"
             for c in sorted(group, key=lambda c: (c["state"] != "running", c["service"])):
                 yield f"  {c['service']:<18} {c['state']:<10} {', '.join(c['ports'])}"
+                for conflict in c.get("conflicts", []):
+                    yield f"    Port conflict · {conflict}"
             volumes = sorted({v for c in group for v in c["volumes"]})
             if volumes:
                 yield f"Volumes    {len(volumes)} · " + ", ".join(
@@ -689,24 +753,36 @@ def largest(trees):
 
 
 def ordered(trees):
-    return sorted(trees, key=lambda t: (not t.active, not t.managed, not t.merged, t.repo, t.branch, t.path))
+    def order(t):
+        sort_key = ()
+        if settings.default_sort == "last_active":
+            sort_key = (-((t.activity or {}).get("timestamp", 0)),)
+        elif settings.default_sort == "size":
+            sort_key = (t.size_bytes is None, -(t.size_bytes or 0))
+        return (not t.pinned, *sort_key, not t.active, not t.managed, not t.merged, t.repo, t.branch, t.path)
+    return sorted(trees, key=order)
 
 
 def table(trees, width, color=False):
-    show_rex = bool(shutil.which("rex"))
+    show_rex = settings.rex != "off" and bool(shutil.which("rex"))
     repo_width = 14 if width >= 95 else 9
-    branch_width = max(12, min(58, width - repo_width - 62))
-    def row(repo, branch, pr, size, docker, rex, mode, cleanup):
+    show_git = width >= 102
+    git_width = 14 if width >= 120 else 9
+    branch_width = max(10, min(58, width - repo_width - 60 - (git_width + 9 if show_git else 0)
+                               + (0 if settings.show_disk_usage else 8) + (0 if show_rex else 5)))
+    def row(repo, branch, pr, size, docker, rex, mode, cleanup, status="GIT", last="LAST"):
+        git_col = f"{clip(status, git_width):<{git_width}}  {last:>5}  " if show_git else ""
+        size_col = f"{size:>6}  " if settings.show_disk_usage else ""
         rex_col = f"{rex:>3}  " if show_rex else ""
         return (f"{clip(repo,repo_width):<{repo_width}}  {clip(branch,branch_width):<{branch_width}}  "
-                f"{pr:<16}  {size:>6}  {docker:>6}  {rex_col}{mode:<6}  {cleanup}")
+                f"{pr:<16}  {git_col}{size_col}{docker:>6}  {rex_col}{mode:<6}  {cleanup}")
     yield row("REPO", "BRANCH", "PULL REQUEST", "SIZE", "DOCKER", "REX", "MODE", "CLEANUP")
     for t in trees:
         docker = "?" if t.containers is None else f"{t.running}/{len(t.containers)}" if t.containers else "—"
         rex = "?" if t.panes is None else str(len(t.panes)) if t.panes else "—"
         branch = t.branch or "@" + t.head[:9]
-        line = row(clean(t.repo.split("/")[-1]), clean(branch), pr_label(t), size_label(t.size_bytes),
-                   docker, rex, t.mode, t.cleanup)
+        line = row(("★ " if t.pinned else "") + clean(t.repo.split("/")[-1]), clean(branch), pr_label(t), size_label(t.size_bytes),
+                   docker, rex, t.mode, t.cleanup, git_label(t.activity), age(t.activity))
         if color:
             shade = {"READY": 78, "WAIT": 221, "BLOCKED": 215, "UNKNOWN": 203, "REVIEW": 213,
                      "OPEN": 81, "ACTIVE": 114, "FAILED": 203, "QUEUED": 221,
@@ -719,6 +795,8 @@ def select(trees, args):
     rows = ordered(t for t in trees if t.kind == "linked" and
                   (not args.active or t.active) and (not args.merged or t.merged) and
                   (not args.cleanup or t.managed))
+    if getattr(args, "sort", None) == "last_active":
+        return sorted(rows, key=lambda t: -(t.activity or {}).get("timestamp", 0))
     return largest(rows) if getattr(args, "sort", None) == "size" else rows
 
 
@@ -744,18 +822,32 @@ def doctor(trees, report):
     return int(s["status"] not in {"OK", "RUNNING", "PENDING", "OFF"} or bool(report["warnings"]))
 
 
-def render(trees, report, directory, width, ids, version, jobs):
-    rows = ordered(t for t in trees if t.kind == "linked")
+FILTERS = ("All", "Merged", "Active", "Ready", "Blocked", "Pinned")
+
+
+def visible(tree, mode):
+    return (mode == "All" or (mode == "Merged" and tree.merged)
+            or (mode == "Active" and tree.active) or (mode == "Pinned" and tree.pinned)
+            or tree.cleanup == mode.upper())
+
+
+def render(trees, report, directory, width, ids, version, jobs, mode="All", group=None):
+    rows = ordered(t for t in trees if t.kind == "linked" and
+                   (visible(t, mode) or t.path in jobs and not jobs[t.path].finished))
     lines = table(rows, width, color=True)
     headings = ["0\t0\t" + line for line in (*header(trees, report), next(lines))]
+    if mode != "All":
+        headings[0] = headings[0].replace("WTDeck ", f"WTDeck · {mode} ({len(rows)}) ", 1)
     output = {}
     for tree, line in zip(rows, lines):
         i = ids.setdefault(tree.path, len(ids) + 1)
         key = f"{i}_{version}"
         job = jobs.get(tree.path)
-        selected = job and job.matches(tree)
+        selected = job and job.matches(tree) and not (tree.pinned and job.finished)
         info = list(detail(tree, explain=not selected))
-        if selected:
+        if selected and group and job in group.members:
+            info = [*group.details(), "", *info]
+        elif selected:
             heading = f"Why        {blocked_hint(job.reason)}" if job.state == "BLOCKED" else job.message()
             info = [heading, *job.lines, "", *info]
         (directory / key).write_text("\n".join(map(clean, info)) + "\n")
@@ -771,7 +863,7 @@ def render(trees, report, directory, width, ids, version, jobs):
 
 
 def snapshot(trees, report):
-    return dict(saved=time.time(), trees=[asdict(t) for t in trees if t.kind == "linked"],
+    return dict(saved=time.time(), config=repr(settings), trees=[asdict(t) for t in trees if t.kind == "linked"],
                 report=dict(health=report["health"], schedule={k: report["schedule"][k]
                             for k in ("status", "last_run")}, warnings=[]))
 
@@ -781,7 +873,7 @@ def cached_rows():
     if not data:
         return None
     try:
-        if not 0 <= time.time() - data["saved"] < SNAPSHOT_TTL:
+        if data.get("config") != repr(settings) or not 0 <= time.time() - data["saved"] < SNAPSHOT_TTL:
             return None
         trees = [Tree(**row) for row in data["trees"]]
         trees = [t for t in trees if t.kind == "linked" and (Path(t.path) / ".git").is_file()]
@@ -946,10 +1038,23 @@ class Removal:
                     for name, status in sorted(audit.changes.items()):
                         label = {"??": "Untracked", "!!": "Local settings", "A ": "Staged addition"}.get(status, status)
                         lines.append(f"{label}  {name!r}")
+                if reason == "active pane or open files" or reason.startswith("Rex activity:"):
+                    _, hits, directories = cleanup.open_files(path)
+                    lines.extend(f"  {name} PID {pid} · {directories.get(pid, 'open file')}"
+                                 for pid, name in sorted(hits.items()))
+                if reason == "active or ambiguous Docker resources":
+                    for c in docker(trees)[0].get(str(path), []):
+                        lines.append(f"  {c['name']} · {c['state']} · {c['directory']}")
                 self.events.put(("BLOCKED", (reason, lines)))
         except Exception as exc:
             # A failed worker must publish a terminal result so the next job can run.
-            self.events.put(("FAILED", f"{type(exc).__name__} · recheck worktree and Docker"))
+            if isinstance(exc, FileNotFoundError):
+                reason = f"Missing {exc.filename}"
+            elif isinstance(exc, subprocess.SubprocessError) and getattr(exc, "cmd", None):
+                reason = f"{exc.cmd[0]} failed"
+            else:
+                reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            self.events.put(("FAILED", f"{reason} · recheck worktree and Docker"))
 
     def update(self, version, timeout=0):
         try:
@@ -995,15 +1100,76 @@ class Removal:
         self.answer.set()
 
 
+class Batch:
+    """A single approval refers to a frozen set of completed previews."""
+    def __init__(self, members):
+        self.members = tuple(members)
+        self.version = None
+
+    def ready(self, version):
+        if self.version is None and all(j.finished or j.state == "CONFIRM" for j in self.members):
+            self.version = version
+            return True
+        return False
+
+    def message(self):
+        force = "FORCE" if self.members[0].force else "CLEAN"
+        if self.version is None:
+            return f"{force} · checking {len(self.members)} selected · no approval yet"
+        pending = [j for j in self.members if j.state == "CONFIRM"]
+        known = sum(j.size or 0 for j in pending)
+        size = size_label(known) + ("+" if any(j.size is None for j in pending) else "")
+        return (f"{force} · y Remove {len(pending)} · n Cancel · {len(self.members)-len(pending)} skipped"
+                f" · {size} estimated · stop {sum(j.stop_count for j in pending)}"
+                f" · close {sum(j.pane_count for j in pending)} panes")
+
+    def details(self):
+        yield self.message()
+        for job in self.members:
+            yield ""
+            if job.state == "CONFIRM":
+                yield from job.lines
+            else:
+                yield f"{job.state} · {job.target[0]} · {job.reason}"
+
+
 class RemovalQueue:
     """Only the UI thread dispatches jobs and updates their visible state."""
-    limit = 3
+    limit = settings.max_parallel
 
     def __init__(self):
         self.jobs = {}
         self.previews = deque()
         self.pending = deque()
         self.last = None
+        self.batch = None
+
+    def request(self, key, rows, version):
+        if not rows or len({t.path for t in rows}) != len(rows):
+            return False
+        if key in ("d", "D"):
+            if self.batch or any(t.path in self.jobs and
+                                 (not self.jobs[t.path].finished or self.jobs[t.path].state == "REMOVED")
+                                 for t in rows):
+                return False
+            for tree in rows:
+                self.key(key, tree, version)
+            if len(rows) > 1:
+                self.batch = Batch([self.jobs[t.path] for t in rows])
+            return True
+        if not self.batch:
+            return self.key(key, rows[0], version)
+        batch = self.batch
+        if (batch.version is None or version < batch.version or not any(
+                j.matches(rows[0]) and (key == "n" or j.state == "CONFIRM") for j in batch.members)
+                or any(self.jobs.get(j.target[0]) is not j for j in batch.members)):
+            return False
+        for job in batch.members:
+            if job.state == "CONFIRM":
+                path, branch, head = job.target
+                self.key(key, Tree(path, "", branch, head, "linked"), version)
+        self.batch = None
+        return True
 
     def key(self, key, tree, version):
         job = self.jobs.get(tree.path)
@@ -1043,6 +1209,10 @@ class RemovalQueue:
             if not job.finished and job.update(version):
                 self.last = job
                 changed = True
+        if self.batch and self.batch.ready(version):
+            changed = True
+            if all(j.finished for j in self.batch.members):
+                self.batch = None
         if changed:
             self.dispatch()
         return changed
@@ -1052,7 +1222,7 @@ class RemovalQueue:
             job = self.jobs.get(tree.path)
             if job and job.state == "REMOVED":
                 continue
-            if job and job.matches(tree) and job.state != "CANCELLED":
+            if job and job.matches(tree) and job.state != "CANCELLED" and not (tree.pinned and job.finished):
                 tree = replace(tree, cleanup=job.state, reason=job.reason)
             yield tree
 
@@ -1067,7 +1237,9 @@ class RemovalQueue:
                 parts.append(f"{len(self.previews)} awaiting preview")
             if counts["CONFIRM"]:
                 parts.append(f"{counts['CONFIRM']} to confirm")
-        if self.last:
+        if self.batch:
+            parts.insert(0, self.batch.message())
+        elif self.last:
             parts.append(self.last.message())
         return "   ".join(parts)
 
@@ -1096,6 +1268,8 @@ def interact(ui, scanner, directory, width, cached):
     ids = {}
     version = 0
     removals = RemovalQueue()
+    mode = "All"
+    notice = ""
     trees, report = cached or ([], None)
     changed = bool(cached)
     failed = False
@@ -1114,24 +1288,47 @@ def interact(ui, scanner, directory, width, cached):
                     if report is None:
                         raise RuntimeError("WTDeck scan failed. Run wtdeck doctor.")
                 for line in actions:
-                    match = re.fullmatch(r"([dynD]) (\d+_(\d+))\n", line)
-                    if not match:
-                        continue
-                    key, token, seen = match.groups()
-                    tree = Tree(**json.loads((directory / (token + ".json")).read_text()))
-                    if removals.key(key, tree, int(seen)):
+                    notice = ""
+                    if line == "f\n":
+                        mode = FILTERS[(FILTERS.index(mode) + 1) % len(FILTERS)]
                         changed = True
+                        continue
+                    if not re.fullmatch(r"[dynDP](?: \d+_\d+)+\n", line):
+                        continue
+                    key, *tokens = line.split()
+                    selected = [Tree(**json.loads((directory / (token + ".json")).read_text())) for token in tokens]
+                    if key == "P":
+                        row = selected[0]
+                        try:
+                            path = Path(row.path)
+                            cleanup.registered(path)
+                            if storage.pinned(path) != row.pinned:
+                                raise ValueError("Pin changed · refresh first")
+                            storage.set_pin(path, not row.pinned)
+                            notice = "Unpinned · d to recheck" if row.pinned else "Pinned · protected from cleanup"
+                        except ERRORS as exc:
+                            notice = f"Pin failed · {exc}"
+                    elif not removals.request(key, selected, int(tokens[0].split("_")[1])):
+                        notice = "Select a row with a completed preview or finish the current batch"
+                    changed = True
                 if removals.update(version + 1):
                     changed = True
-                if changed and (directory / "ui.sock").exists():
+                if changed and report is not None and (directory / "ui.sock").exists():
                     version += 1
                     info = report.copy()
-                    message = removals.message()
+                    for row in trees:
+                        if row.kind == "linked":
+                            row.pinned = storage.pinned(row.path)
+                            if row.pinned:
+                                row.cleanup, row.reason = "BLOCKED", "pinned worktree"
+                            elif row.reason == "pinned worktree":
+                                row.cleanup, row.reason = "REVIEW", "Unpinned · d to recheck"
+                    message = notice or removals.message()
                     if failed:
                         message = ("Scan failed · run wtdeck doctor   " + message).rstrip()
                     if message:
                         info["message"] = message
-                    render(list(removals.rows(trees)), info, directory, width, ids, version, removals.jobs)
+                    render(list(removals.rows(trees)), info, directory, width, ids, version, removals.jobs, mode, removals.batch)
                     try:
                         reload_view(directory)
                     except (OSError, RuntimeError):
@@ -1152,7 +1349,11 @@ def dashboard(print_dir=False, refresh=False):
                   "import os,runpy,sys; sys.path.insert(0,os.path.dirname(sys.argv[1])); "
                   "runpy.run_path(sys.argv[1])['stream']()", str(Path(__file__).resolve())]
         enter_action = "cd" if print_dir else "Print cd"
-        cmd = ["fzf", "--ansi", "--layout=reverse", "--no-sort", "--delimiter=\t",
+        keys = "j,k,q,s,d,D,y,n,P,f,a,space,p,g,o,c,l,v,m,h,u,N,b,?,/"
+        tools = ["--bind=" + key + ":execute(sh tool " + ("help" if key == "?" else key)
+                 + ("" if key in "Nhbu?" else " {2}") + ")+transform(sh rescan-if-needed)"
+                 for key in "pgoclvmhuNb?"]
+        cmd = ["fzf", "--ansi", "--multi", "--bind=enter:deselect-all+accept", "--layout=reverse", "--no-sort", "--delimiter=\t",
                "--with-nth=3..", "--accept-nth=2", "--track", "--id-nth=1", "--header-lines=3", "--header-first", "--border=rounded",
                "--border-label= WTDeck ", "--prompt= Search › ", "--info=inline-right",
                "--color=border:60,header:110,prompt:80,pointer:80,hl:222,hl+:222",
@@ -1166,13 +1367,22 @@ def dashboard(print_dir=False, refresh=False):
                'printf "change-border-label( %s )+reload-sync(sh view)" "$label"',
                "--bind=ctrl-r:print(refresh)+accept-or-print-query",
                "--no-input", "--bind=j:down,k:up,q:abort,ctrl-j:down,ctrl-k:up",
-               *(f"--bind={key}:execute-silent(echo {key} {{2}} >> actions)" for key in "dynD"),
-               "--bind=/:show-input+unbind(j,k,d,q,s,y,n,D,/)",
+               "--bind=space:toggle,a:toggle-all,f:deselect-all+execute-silent(echo f >> actions)",
+               *(f"--bind={key}:execute-silent(echo {key} {{+2}} >> actions)+deselect-all" for key in "dD"),
+               *(f"--bind={key}:execute-silent(echo {key} {{2}} >> actions)" for key in "ynP"),
+               *tools,
+               f"--bind=/:deselect-all+show-input+unbind({keys})",
                '--bind=esc:transform:if [ "$FZF_INPUT_STATE" = enabled ]; then '
-               'echo "hide-input+rebind(j,k,d,q,s,y,n,D,/)"; else echo abort; fi',
-               f"--footer= j/k Move  / Search  Enter {enter_action}  Tab Details  s Size  d Clean  D Force  Ctrl-R Reload  q Quit  Esc Back "]
+               f'echo "hide-input+rebind({keys})"; else echo abort; fi',
+               f"--footer= j/k Move  / Search  f Filter  Space Mark  Enter {enter_action}  Tab Details  s Size  d Clean  D Force  ? Help  q Quit "]
         directory = Path(folder)
         (directory / "actions").touch()
+        tool = [sys.executable, "-I", "-c",
+                "import sys;sys.path.insert(0,sys.argv[1]);import wtdeck_actions;wtdeck_actions.show()",
+                str(Path(__file__).resolve().parent)]
+        (directory / "tool").write_text('exec ' + shlex.join(tool) + ' "$@" </dev/tty >/dev/tty 2>&1\n')
+        (directory / "rescan-if-needed").write_text(
+            'if test -f rescan; then unlink rescan; echo "print(refresh)+accept-or-print-query"; fi\n')
         cached = None if refresh else cached_rows()
         width = os.get_terminal_size(sys.stderr.fileno()).columns - 7
         env = {**os.environ, "FZF_DEFAULT_OPTS": "", "FZF_DEFAULT_OPTS_FILE": "", "SHELL": "/bin/sh",
@@ -1219,6 +1429,12 @@ def dashboard(print_dir=False, refresh=False):
         if print_dir:
             if "\n" in tree.path:
                 sys.exit("Cannot pass a multiline path to the shell.")
+            try:
+                visits = storage.DATA / "visits"
+                visits.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (visits / storage.key(tree.path)).touch(mode=0o600)
+            except OSError:
+                print("Could not save visit time", file=sys.stderr)
             print(tree.path)
         else:
             print("Directory unchanged. Run the command below to switch.", file=sys.stderr)
@@ -1231,24 +1447,32 @@ def dashboard(print_dir=False, refresh=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--print-dir", action="store_true", help="print selected path for shell integration")
+    from wtdeck_actions import add_commands, cli, describe
     commands = parser.add_subparsers(dest="command")
+    add_commands(commands)
     listing = commands.add_parser("list", help="print a worktree snapshot")
     listing.add_argument("--active", action="store_true", help="running containers or a Rex pane")
     listing.add_argument("--merged", action="store_true", help="branch or commit has a merged PR")
     listing.add_argument("--cleanup", action="store_true", help="all checkouts in cleanup scope")
     listing.add_argument("--refresh", action="store_true", help="remeasure all directory sizes")
-    listing.add_argument("--sort", choices=["size"], help="show largest worktrees first")
+    listing.add_argument("--sort", choices=["size", "last_active"], help="sort largest or most recently active first")
     listing.add_argument("--json", action="store_true", help="machine-readable snapshot")
     commands.add_parser("doctor", help="inspect sources, LaunchAgent, stale and unmapped resources")
     cleaning = commands.add_parser("cleanup", allow_abbrev=False,
-                                    help="preview eligible ~/.worktrees checkouts, or apply explicitly")
+                                    help="preview eligible AUTO checkouts, or apply explicitly")
     cleaning.add_argument("--apply", action="store_true",
                           help="remove eligible worktrees and their stopped Compose resources, keep branches and volumes")
     args = parser.parse_args()
     if args.print_dir and (args.command or not sys.stdin.isatty()):
         parser.error("--print-dir requires the interactive dashboard")
+    if args.command not in (None, "cleanup", "list", "doctor"):
+        try:
+            cli(args)
+        except ERRORS as exc:
+            parser.error(clean(describe(exc)))
+        return 0
     if args.command == "cleanup":
         return cleanup.run(apply=args.apply)
     if not args.command and sys.stdin.isatty() and (sys.stdout.isatty() or args.print_dir):
@@ -1285,6 +1509,7 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["wtdeck"] = sys.modules[__name__]
     try:
         sys.exit(main())
     except KeyboardInterrupt:

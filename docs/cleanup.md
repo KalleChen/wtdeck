@@ -8,12 +8,12 @@ Start with `d` on one row or run `wtdeck cleanup` for a batch preview. Both let 
 
 | Action | Scope | When removal starts |
 | --- | --- | --- |
-| `d` | One selected worktree | After you press `y` on that row |
-| `Shift-D` | One selected worktree, with [force options](#forced-cleanup) | After you press `y` on that row |
+| `d` | One or more marked worktrees | After you press `y` on a confirmation row |
+| `Shift-D` | One or more marked worktrees, with [force options](#forced-cleanup) | After you press `y` on a confirmation row |
 | `wtdeck cleanup` | All `AUTO` worktrees | Preview only |
 | `wtdeck cleanup --apply` | All eligible `AUTO` worktrees | Immediately, without a prompt |
 
-**Mode** describes the path. Registered linked worktrees directly under `~/.worktrees/<repo>/<name>` are `AUTO`. Other locations are `MANUAL`. You can preview either mode in the dashboard. Installing WTDeck leaves scheduling off.
+**Mode** describes the path. By default, registered linked worktrees directly under `~/.worktrees/<repo>/<name>` are `AUTO`. Other locations are `MANUAL`. You can preview either mode in the dashboard. Installing WTDeck leaves scheduling off.
 
 **Cleanup** describes the latest check. A worktree can be `MANUAL` and `READY`, or `AUTO` and `BLOCKED`.
 
@@ -29,17 +29,21 @@ Start with `d` on one row or run `wtdeck cleanup` for a batch preview. Both let 
 
 For example, `no PR · clean` means Git found a clean working directory but WTDeck couldn't find a qualifying PR. A merged PR with `≠` may still leave local commits to review. The **exact** count includes unique merged PRs with a matching source repository, branch, and HEAD.
 
-## Remove one worktree
+## Remove one or more worktrees
 
 1. Save your work. If you're in search mode, press `Esc` to return to the filtered list.
-2. Select the checkout and press `d`. Press `Tab` to review the full path, branch, commit, files, and Docker resources.
-3. When the row shows `CONFIRM`, press `n` to cancel or `y` to approve. Each approval applies only to the selected row. **Approval is final**, including for queued jobs.
+2. Select a checkout or mark several with `Space`. Press `d`. Press `Tab` to review the full path, branch, commit, files, and Docker resources.
+3. When the row shows `CONFIRM`, press `n` to cancel or `y` to approve. When you mark several rows, wait for the combined preview. One `y` on a group member approves the listed eligible checkouts. Skipped rows remain untouched. The group can partially succeed if a later check fails. **Approval is final**, including for queued jobs.
 
-You can keep navigating during cleanup. Up to three previews and three removals can run at once per dashboard. Previews move from `PENDING` to `CHECKING`. Approved jobs start in confirmation order, showing `QUEUED` while they wait and `REMOVING` while they run. The final Git removal runs one at a time within each repository.
+You can keep navigating during cleanup. By default, up to three previews and three removals can run at once per dashboard. Previews move from `PENDING` to `CHECKING`. Approved jobs start in confirmation order, showing `QUEUED` while they wait and `REMOVING` while they run. The final Git removal runs one at a time within each repository.
 
 Successful rows disappear. A `BLOCKED` or `FAILED` row keeps its reason while other jobs continue. Quitting or reloading cancels unconfirmed previews and waits for approved work to finish.
 
+Pinned paths and protected branches block force, standard, and scheduled cleanup. Use `P` to toggle a pin or run `wtdeck unpin /path/to/worktree`. Pins stay local to your user.
+
 ## Standard checks
+
+The examples below use the default 72-hour grace period. Change `cleanup.merged_after_hours` in the [configuration](../README.md#configuration) to adjust it.
 
 For an ordinary branch, WTDeck looks for a unique PR from the same repository and branch, merged at least 72 hours ago. The local HEAD must match the PR head. A configured upstream must point to the same branch on `origin`, and its local remote-tracking ref must match HEAD if present.
 
@@ -65,14 +69,22 @@ WTDeck still protects primary checkouts, `main`, `master`, detached HEADs, neste
 
 - **Docker.** Check `STOP + REMOVE` for running containers and `REMOVE` for exited or created containers. Only force can stop a running container. WTDeck verifies the Compose working directory and primary configuration, then uses full container IDs. Force allows extra configuration files in `/private/tmp` or the system temporary directory. WTDeck leaves these external files untouched.
 - **Shared resources.** Cross-checkout Compose projects, conflicting bind mounts, auto-removing containers, and paused or restarting containers can block removal. WTDeck can remove an empty, exclusive Compose default network. Mount records go to `~/Library/Logs/wtdeck-volumes.jsonl`.
-- **Your shell.** When launched from a linked worktree, the zsh integration temporarily moves the calling shell to your home directory. Quitting returns you to the original directory if it still exists. Without the integration, start WTDeck outside the directory you plan to remove.
+- **Your shell.** When launched from a linked worktree, the shell integration temporarily moves the calling shell to your home directory. Quitting returns you to the original directory if it still exists. Without the integration, start WTDeck outside the directory you plan to remove.
 - **Other panes.** If Rex is on your PATH, WTDeck checks it for activity. Force can close verified local panes listed in the preview. Closing the last pane closes its window. Unverified working directories, resume records alone, other processes, or an unreachable Rex installation can block cleanup.
 
 Removal happens in stages. After any required backup, WTDeck stops approved containers, closes approved panes, removes eligible Docker resources, then removes the checkout. It repeats checks between stages. If a container writes to a bind mount during shutdown, for example, cleanup may stop with the checkout still present. **Completed steps aren't rolled back.** Inspect the changes before retrying.
 
+### Restore from history
+
+Use `h` to inspect receipts or `u` to choose a completed removal and confirm recovery. In a shell, use `wtdeck history` followed by `wtdeck restore REMOVAL_ID`. Receipts live under `~/.local/share/wtdeck/history/`. A `started` entry without a completed removal can indicate an interrupted or blocked operation. Inspect that checkout before retrying.
+
+A Git-only restore recreates the checkout at its original commit. With a backup, WTDeck also restores staged and unstaged changes, untracked files, and saved ignored files. Restoration stops if the branch moved, the destination exists, or the backup doesn't match. If patching fails after creation, the partial checkout and backup remain for manual recovery. Containers, panes, and discarded files outside the backup cannot be restored this way.
+
 ### Recover local changes after forced cleanup
 
 When local changes or ignored files require a backup, forced cleanup saves them under `~/.local/share/wtdeck/backups/`. Keep this directory private. It may contain plaintext credentials and `.env` files. Rebuildable caches, default settings copies, and ordinary dependency packages are excluded.
+
+For older backups without a receipt or for manual recovery, follow these steps.
 
 1. Find the backup directory for the removal. Read `checkout.json` for the original path, branch ref, and commit.
 2. Create a clean worktree at the recorded commit and change into it.

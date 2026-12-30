@@ -1,0 +1,20 @@
+[scan]
+roots = ["~/Develop", "~/Projects", "~/.codex/worktrees"]
+max_depth = 5
+
+[cleanup]
+auto_roots = ["~/.worktrees"]
+merged_after_hours = 72
+max_parallel = 3
+protected_branches = ["main", "master", "develop"]
+
+[dashboard]
+default_sort = "last_active"
+show_disk_usage = true
+editor = "code"
+
+[integrations]
+docker = "auto"
+github = "auto"
+gitlab = "auto"
+rex = "auto"
