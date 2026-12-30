@@ -13,12 +13,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.9', '3.14']
+        include:
+          # setup-python provides 3.9 for Ubuntu 24.04 and Intel macOS.
+          - os: ubuntu-24.04
+            python: '3.9'
+          - os: macos-15-intel
+            python: '3.9'
+          - os: ubuntu-latest
+            python: '3.14'
+          - os: macos-latest
+            python: '3.14'
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: python -B -m unittest -v
@@ -39,7 +47,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Package and publish the tested tag
         env:
           GH_TOKEN: ${{ github.token }}
